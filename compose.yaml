@@ -1,0 +1,28 @@
+x-default: &default
+  image: ${CALIBRATION_IMAGE:-solo-lite-verifier:20261126-v3}
+  pull_policy: never
+  read_only: true
+  init: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /project
+  volumes: [.:/project:ro]
+  networks: [local]
+  entrypoint: [python3, -B]
+services:
+  broker:
+    <<: *default
+    command: [service.py, broker, /tmp/reviews.sqlite, --bind, 0.0.0.0]
+  range:
+    <<: *default
+    command: [service.py, range, 'broker:8080', --bind, 0.0.0.0]
+  sequence:
+    <<: *default
+    command: [service.py, sequence, 'broker:8080', --bind, 0.0.0.0]
+  client:
+    <<: *default
+    command: [demo.py, 'broker:8080', 'range:8080', 'sequence:8080']
+networks:
+  local:
+    internal: true
