@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 
 from releases import Conflict, REVIEWERS, Releases
 from ops import OpsBroker
+from handoff import HANDOFF_BODY_LIMIT, RECEIVE_BODY_LIMIT
 
 
 def request(address, path, payload=None):
@@ -77,6 +78,25 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('expected request object')
         return obj
 
+    def json_object_body(self, limit):
+        """Read and parse a JSON object body bounded by ``limit`` bytes."""
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid request size')
+        if size < 0:
+            raise ValueError('invalid request size')
+        raw = self.rfile.read(size) if size > 0 else b''
+        if len(raw) > limit:
+            raise ValueError('request body exceeds the size limit')
+        try:
+            obj = json.loads(raw.decode('utf-8')) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError('invalid JSON request body')
+        if not isinstance(obj, dict):
+            raise ValueError('expected request object')
+        return obj
+
     def route(self):
         if self.command == 'GET' and self.path.split('?', 1)[0] == '/health':
             return {'ready': True}
@@ -97,6 +117,18 @@ class Handler(BaseHTTPRequestHandler):
                     return backend.get_op(name)
             if resource == 'active' and self.command == 'GET':
                 return backend.active(name)
+            if resource == 'handoff':
+                if self.command == 'POST':
+                    body = self.json_object_body(HANDOFF_BODY_LIMIT)
+                    return backend.create_handoff(name, body)
+                if self.command == 'GET':
+                    return backend.get_handoff(name)
+            if resource == 'receive':
+                if self.command == 'POST':
+                    body = self.json_object_body(RECEIVE_BODY_LIMIT)
+                    return backend.receive_package(name, body)
+                if self.command == 'GET':
+                    return backend.get_receive(name)
             if resource == 'artifact' and self.command == 'GET':
                 return backend.inspect(name)
             if resource == 'artifact' and self.command == 'POST':

@@ -28,6 +28,7 @@ import uuid
 from contextlib import closing
 
 from releases import Conflict, REVIEWERS, Releases
+from handoff import HandoffManager
 
 #: Artifact (and operation/station) identifier grammar shared with the broker.
 ID_RE = re.compile(r'[A-Za-z0-9_-]{1,40}\Z')
@@ -420,6 +421,7 @@ class OpsBroker:
         self.path = os.path.abspath(str(path))
         self.releases = Releases(self.path)
         self.store = OpsStore(self.path)
+        self.handoffs = HandoffManager(self.path, releases=self.releases)
         self.instance_id = f'{uuid.uuid4().hex[:12]}-{os.getpid()}'
         self._stop = threading.Event()
         self._kick = threading.Event()
@@ -474,6 +476,20 @@ class OpsBroker:
         if not valid_id(station):
             raise ValueError('invalid station identifier')
         return self.store.active(station)
+
+    # -- Handoff package and receiving archive endpoints -------------------
+
+    def create_handoff(self, handoff_id, body):
+        return self.handoffs.create_handoff(handoff_id, body)
+
+    def get_handoff(self, handoff_id):
+        return self.handoffs.get_handoff(handoff_id)
+
+    def receive_package(self, receive_id, body):
+        return self.handoffs.receive_package(receive_id, body)
+
+    def get_receive(self, receive_id):
+        return self.handoffs.get_receive(receive_id)
 
     # -- Ordered background dispatcher -------------------------------------
 

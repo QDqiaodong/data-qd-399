@@ -82,6 +82,32 @@ class Releases:
                 raise Conflict('different sample payload on replay')
             return current
 
+    def admit_batch_frozen(self, entries):
+        """Admit many artifacts under one shared current policy generation.
+
+        Used by handoff reception: every transferred artifact is frozen with
+        the receiving lab's single current rule set and starts with no local
+        verdicts.  ``entries`` is a list of ``(name, samples)``.  An id that
+        already exists is a :class:`Conflict` even when the samples match; the
+        whole batch commits atomically.
+        """
+        with self.transaction(write=True) as db:
+            generation, required = self.policy_row(db)
+            for name, samples in entries:
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', name):
+                    raise ValueError('invalid artifact identifier')
+                if (not isinstance(samples, list) or not 1 <= len(samples) <= 64
+                        or any(type(n) is not int or not -32768 <= n <= 32767
+                               for n in samples)):
+                    raise ValueError('expected 1–64 signed integer calibration points')
+                exists = db.execute(
+                    'SELECT 1 FROM artifacts WHERE id=?', (name,)).fetchone()
+                if exists is not None:
+                    raise Conflict(f'artifact {name} is already admitted')
+                db.execute('INSERT INTO artifacts VALUES (?,?,?,?)',
+                           (name, json.dumps(samples), generation, required))
+            return {'generation': generation, 'required': json.loads(required)}
+
     @staticmethod
     def outcome(db, name, target):
         scores = {key: bool(value) for key, value in db.execute(
