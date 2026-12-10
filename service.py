@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from releases import Conflict, REVIEWERS, Releases
+from ops import OpsBroker
 
 
 def request(address, path, payload=None):
@@ -43,7 +44,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self):
         try:
-            result, code = self.route(), 200
+            routed = self.route()
+            if isinstance(routed, tuple):
+                result, code = routed
+            else:
+                result, code = routed, 200
         except KeyError:
             result, code = {'error': 'artifact or endpoint not found'}, 404
         except Conflict as error:
@@ -73,10 +78,11 @@ class Handler(BaseHTTPRequestHandler):
         return obj
 
     def route(self):
-        if self.command == 'GET' and self.path == '/health':
+        if self.command == 'GET' and self.path.split('?', 1)[0] == '/health':
             return {'ready': True}
         backend = self.server.backend
-        _, _, path = self.path.partition('/')
+        path = self.path.split('?', 1)[0].split('#', 1)[0]
+        _, _, path = path.partition('/')
         resource, _, name = path.partition('/')
         if isinstance(backend, Worker):
             if resource == 'assess' and self.command == 'POST':
@@ -84,6 +90,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('invalid artifact identifier')
                 return backend.assess(name)
         else:
+            if resource == 'ops':
+                if self.command == 'POST':
+                    return backend.submit_op(name, self.body()), 202
+                if self.command == 'GET':
+                    return backend.get_op(name)
+            if resource == 'active' and self.command == 'GET':
+                return backend.active(name)
             if resource == 'artifact' and self.command == 'GET':
                 return backend.inspect(name)
             if resource == 'artifact' and self.command == 'POST':
@@ -104,7 +117,7 @@ def main():
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
-    backend = Releases(args.target) if args.role == 'broker' else Worker(args.target, args.role)
+    backend = OpsBroker(args.target) if args.role == 'broker' else Worker(args.target, args.role)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()
