@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from releases import Conflict, REVIEWERS, Releases
 from ops import OpsBroker
 from handoff import HANDOFF_BODY_LIMIT, RECEIVE_BODY_LIMIT
+from runs import MAX_FRAGMENT_BYTES, Raw
 
 
 def request(address, path, payload=None):
@@ -46,6 +47,8 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self):
         try:
             routed = self.route()
+            if isinstance(routed, Raw):
+                return self.respond_raw(routed)
             if isinstance(routed, tuple):
                 result, code = routed
             else:
@@ -68,6 +71,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def respond_raw(self, raw):
+        self.send_response(raw.code)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(raw.length))
+        self.end_headers()
+        chunks = raw.chunks
+        if isinstance(chunks, (bytes, bytearray, memoryview)):
+            chunks = (chunks,)
+        try:
+            for chunk in chunks:
+                self._write_all(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _write_all(self, data):
+        # wfile is unbuffered (wbufsize=0), so a single write() may send only
+        # part of a large chunk; loop until everything is on the wire.
+        view = memoryview(data)
+        while len(view):
+            sent = self.wfile.write(view)
+            if sent is None:
+                sent = len(view)
+            view = view[sent:]
 
     def body(self):
         size = int(self.headers.get('Content-Length', '0'))
@@ -96,6 +123,71 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(obj, dict):
             raise ValueError('expected request object')
         return obj
+
+    def raw_body(self, limit):
+        """Read a raw fragment body: non-empty, even-sized, at most ``limit``.
+
+        The body only counts once it has been received in full; a truncated
+        transfer confirms nothing.  Both ``Content-Length`` and chunked
+        transfer coding are accepted.  Slightly oversize bodies are drained
+        before the error response so the client sees a clean 400 instead of
+        a reset connection.
+        """
+        if 'chunked' in self.headers.get('Transfer-Encoding', '').lower():
+            return self._chunked_body(limit)
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid request size')
+        if size == 0 or size > limit or size % 2:
+            if 0 < size <= 4 * 1024 * 1024:
+                self._drain(size)
+            raise ValueError(
+                'fragment body must be a non-empty even number of bytes '
+                f'up to {limit}')
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError('truncated request body')
+        return raw
+
+    def _drain(self, size):
+        remaining = size
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _chunked_body(self, limit):
+        parts = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            try:
+                size = int(line.split(b';', 1)[0].strip(), 16)
+            except ValueError:
+                raise ValueError('invalid chunk header')
+            if size == 0:
+                # Consume optional trailers up to the terminating empty line.
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if trailer in (b'\r\n', b'\n', b''):
+                        break
+                break
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError('truncated request body')
+            self.rfile.read(2)  # CRLF after each chunk
+            total += size
+            if total <= limit:
+                parts.append(data)
+            if total > 4 * 1024 * 1024:
+                break  # far over the limit; stop without draining further
+        if total == 0 or total > limit or total % 2:
+            raise ValueError(
+                'fragment body must be a non-empty even number of bytes '
+                f'up to {limit}')
+        return b''.join(parts)
 
     def route(self):
         if self.command == 'GET' and self.path.split('?', 1)[0] == '/health':
@@ -129,6 +221,24 @@ class Handler(BaseHTTPRequestHandler):
                     return backend.receive_package(name, body)
                 if self.command == 'GET':
                     return backend.get_receive(name)
+            if resource == 'runs':
+                parts = name.split('/')
+                if len(parts) == 1:
+                    if self.command == 'POST':
+                        return backend.open_run(parts[0], self.body())
+                    if self.command == 'GET':
+                        return backend.get_run(parts[0])
+                elif len(parts) == 2 and parts[1] == 'delivery':
+                    if self.command == 'GET':
+                        return backend.deliver_run(parts[0])
+                elif len(parts) == 3:
+                    run_id, probe, offset = parts
+                    if self.command == 'POST':
+                        return backend.post_fragment(
+                            run_id, probe, offset, self.raw_body(MAX_FRAGMENT_BYTES))
+                    if self.command == 'GET':
+                        return backend.get_fragment(run_id, probe, offset)
+                raise KeyError(name)
             if resource == 'artifact' and self.command == 'GET':
                 return backend.inspect(name)
             if resource == 'artifact' and self.command == 'POST':

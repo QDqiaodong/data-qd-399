@@ -29,6 +29,7 @@ from contextlib import closing
 
 from releases import Conflict, REVIEWERS, Releases
 from handoff import HandoffManager
+from runs import RunsManager
 
 #: Artifact (and operation/station) identifier grammar shared with the broker.
 ID_RE = re.compile(r'[A-Za-z0-9_-]{1,40}\Z')
@@ -422,6 +423,7 @@ class OpsBroker:
         self.releases = Releases(self.path)
         self.store = OpsStore(self.path)
         self.handoffs = HandoffManager(self.path, releases=self.releases)
+        self.runs = RunsManager(self.path, self.store.active)
         self.instance_id = f'{uuid.uuid4().hex[:12]}-{os.getpid()}'
         self._stop = threading.Event()
         self._kick = threading.Event()
@@ -430,6 +432,7 @@ class OpsBroker:
         self._dispatcher.start()
 
     def close(self):
+        self.runs.close()
         self._stop.set()
         self._kick.set()
         self._dispatcher.join(timeout=2)
@@ -490,6 +493,23 @@ class OpsBroker:
 
     def get_receive(self, receive_id):
         return self.handoffs.get_receive(receive_id)
+
+    # -- Dual-probe measurement batch endpoints -------------------------------
+
+    def open_run(self, run_id, body):
+        return self.runs.open_run(run_id, body)
+
+    def get_run(self, run_id):
+        return self.runs.get_run(run_id)
+
+    def post_fragment(self, run_id, probe, offset, body):
+        return self.runs.post_fragment(run_id, probe, offset, body)
+
+    def get_fragment(self, run_id, probe, offset):
+        return self.runs.get_fragment(run_id, probe, offset)
+
+    def deliver_run(self, run_id):
+        return self.runs.deliver(run_id)
 
     # -- Ordered background dispatcher -------------------------------------
 
