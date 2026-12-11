@@ -514,6 +514,12 @@ class OpsBroker:
     def deliver_run(self, run_id):
         return self.runs.deliver(run_id)
 
+    def repair_run(self, run_id, probe, offset, body):
+        return self.runs.repair(run_id, probe, offset, body)
+
+    def verified_run(self, run_id, start, end):
+        return self.runs.verified(run_id, start, end)
+
     def set_retention(self, run_id, body):
         return self.runs.set_retention(run_id, body)
 

@@ -33,6 +33,7 @@ without ever producing diverging decisions.
 """
 
 import array
+import base64
 import json
 import operator
 import os
@@ -42,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from contextlib import closing, contextmanager
 
 from releases import Conflict
@@ -59,6 +61,14 @@ MAX_RUNS = 16
 MAX_COUNT = 8_388_608          # 2**23 samples per probe
 MAX_LIMIT = 65_535
 MAX_FRAGMENT_BYTES = 1024 * 1024  # 1 MiB wire limit per fragment
+
+#: A station-side repair record carries the same little-endian sample coding
+#: as a normal fragment, but may span fragment boundaries.
+MAX_REPAIR_BYTES = 3 * 1024 * 1024  # 3 MiB wire limit per repair record
+MAX_REPAIR_FRAGMENTS = 64           # at most this many confirmed fragments
+
+#: Verified delivery emits at most this many primary samples per JSONL line.
+VERIFIED_LINE_SAMPLES = 65_536
 
 #: At most this many retired batch ids stay answerable (with 410) per store.
 MAX_RETIRED = 64
@@ -100,6 +110,7 @@ CREATE TABLE IF NOT EXISTS runs(
     decision TEXT,
     first_bad INTEGER,
     keep INTEGER NOT NULL DEFAULT 0,
+    repairable INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fragments(
@@ -109,6 +120,7 @@ CREATE TABLE IF NOT EXISTS fragments(
     n INTEGER NOT NULL,
     data BLOB NOT NULL,
     created_at REAL NOT NULL,
+    crc INTEGER,
     PRIMARY KEY (run, probe, base)
 );
 CREATE TABLE IF NOT EXISTS coverage(
@@ -144,6 +156,23 @@ class Raw:
         self.code = code
 
 
+class Lines:
+    """A streamed response with no upfront length (JSON Lines).
+
+    The connection is closed after the final line, so a response whose size
+    is only known while it is produced needs no ``Content-Length``.  Every
+    yielded chunk is already wire-encoded text; the server writes it through
+    the same loop used for raw deliveries and never buffers the whole body.
+    """
+
+    __slots__ = ('chunks', 'code', 'content_type')
+
+    def __init__(self, chunks, code=200, content_type='application/x-ndjson'):
+        self.chunks = chunks
+        self.code = code
+        self.content_type = content_type
+
+
 def parse_offset(text):
     """Parse a zero-based decimal sample offset or raise ``ValueError``."""
     if not isinstance(text, str) or OFFSET_RE.fullmatch(text) is None:
@@ -167,6 +196,28 @@ def check_fragment_body(body):
             'fragment body must be a non-empty even number of bytes '
             f'up to {MAX_FRAGMENT_BYTES}')
     return bytes(body)
+
+
+def check_repair_body(body):
+    """Validate a station repair record: same coding, at most 3 MiB."""
+    if not isinstance(body, (bytes, bytearray, memoryview)):
+        raise ValueError('expected raw sample bytes')
+    size = len(body)
+    if size == 0 or size > MAX_REPAIR_BYTES or size % 2:
+        raise ValueError(
+            'repair body must be a non-empty even number of bytes '
+            f'up to {MAX_REPAIR_BYTES}')
+    return bytes(body)
+
+
+def digest(data):
+    """First-confirmed-bytes digest used to detect equal-length corruption.
+
+    The archive is otherwise trusted; the digest only has to catch a
+    same-length bit flip in a stored shard, so a 32-bit CRC is plenty and
+    costs almost nothing when fragments are confirmed.
+    """
+    return zlib.crc32(data) & 0xFFFFFFFF
 
 
 def _scan(chunk_p, pos_p, chunk_w, pos_w, nbytes, limit):
@@ -269,6 +320,16 @@ class RunsManager:
             if 'keep' not in columns:
                 db.execute(
                     'ALTER TABLE runs ADD COLUMN keep INTEGER NOT NULL DEFAULT 0')
+            # Repairable batches and the first-confirmed fragment digests.
+            if 'repairable' not in columns:
+                db.execute(
+                    'ALTER TABLE runs ADD COLUMN repairable INTEGER NOT NULL DEFAULT 0')
+            fragment_columns = {
+                row[1] for row in db.execute('PRAGMA table_info(fragments)')}
+            if 'crc' not in fragment_columns:
+                # NULL marks rows confirmed by an older version; they are
+                # treated as healthy and never rewritten by repairs.
+                db.execute('ALTER TABLE fragments ADD COLUMN crc INTEGER')
         if mode != 1:  # 1 = FULL; 0 = NONE; 2 = INCREMENTAL
             # A populated legacy store needs the mode change plus one VACUUM
             # to reorganise its pages; a peer broker holding the database
@@ -350,10 +411,12 @@ class RunsManager:
             'id': row[0], 'station': row[1], 'samples': row[2],
             'dev_limit': row[3], 'calibration': row[4], 'complete': row[5],
             'decision': row[6], 'first_bad': row[7], 'keep': bool(row[8]),
+            'repairable': bool(row[9]),
         }
 
     _RUN_COLUMNS = ('SELECT id, station, samples, dev_limit, calibration, '
-                    'complete, decision, first_bad, keep FROM runs')
+                    'complete, decision, first_bad, keep, repairable '
+                    'FROM runs')
 
     def _is_retired(self, db, run_id):
         return db.execute(
@@ -389,6 +452,7 @@ class RunsManager:
             'limit': run['dev_limit'],
             'calibration': json.loads(run['calibration']),
             'state': state,
+            'repairable': run['repairable'],
         }
         if run['decision'] == 'held':
             view['first_bad'] = run['first_bad']
@@ -411,11 +475,15 @@ class RunsManager:
         if type(limit) is not int or not 0 <= limit <= MAX_LIMIT:
             raise ValueError(
                 f'limit must be an integer in 0..{MAX_LIMIT}')
-        return station, count, limit
+        repairable = body.get('repairable', False)
+        if type(repairable) is not bool:
+            raise ValueError('repairable must be a boolean')
+        return station, count, limit, repairable
 
     @staticmethod
-    def _replay(run, station, count, limit):
-        if (run['station'], run['samples'], run['dev_limit']) != (station, count, limit):
+    def _replay(run, station, count, limit, repairable):
+        if (run['station'], run['samples'], run['dev_limit'],
+                run['repairable']) != (station, count, limit, repairable):
             raise Conflict('run id is already open with different parameters')
         return RunsManager._view(run), 200
 
@@ -423,14 +491,14 @@ class RunsManager:
         """Open a batch (201) or reconcile an idempotent replay (200)."""
         if not valid_id(run_id):
             raise ValueError('invalid run identifier')
-        station, count, limit = self._check_params(body)
+        station, count, limit, repairable = self._check_params(body)
 
         with closing(self._connect()) as db:
             run = self._find_run(db, run_id)
             if run is None and self._is_retired(db, run_id):
                 raise Gone(f'run {run_id} has been retired')
         if run is not None:
-            return self._replay(run, station, count, limit)
+            return self._replay(run, station, count, limit, repairable)
 
         # The open-time station install snapshot is frozen into the batch;
         # a later station cutover must not change it.  KeyError -> 404.
@@ -443,7 +511,7 @@ class RunsManager:
         with self._immediate() as db:
             run = self._find_run(db, run_id)
             if run is not None:  # a concurrent opener committed first
-                return self._replay(run, station, count, limit)
+                return self._replay(run, station, count, limit, repairable)
             if self._is_retired(db, run_id):
                 raise Gone(f'run {run_id} has been retired')
             total = db.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
@@ -458,9 +526,10 @@ class RunsManager:
                     'would be exceeded')
             db.execute(
                 '''INSERT INTO runs(id, station, samples, dev_limit, calibration,
-                                    complete, keep, created_at)
-                   VALUES (?, ?, ?, ?, ?, 0, 0, ?)''',
-                (run_id, station, count, limit, calibration, time.time()))
+                                    complete, keep, repairable, created_at)
+                   VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)''',
+                (run_id, station, count, limit, calibration,
+                 1 if repairable else 0, time.time()))
             return self._view(self._find_run(db, run_id)), 201
 
     def get_run(self, run_id):
@@ -500,9 +569,10 @@ class RunsManager:
                 raise Conflict('fragment overlaps an already confirmed range')
 
             db.execute(
-                '''INSERT INTO fragments(run, probe, base, n, data, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)''',
-                (run_id, probe, offset, samples, body, time.time()))
+                '''INSERT INTO fragments(run, probe, base, n, data, created_at, crc)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                (run_id, probe, offset, samples, body, time.time(),
+                 digest(body)))
             db.execute(
                 '''INSERT INTO coverage(run, probe, n) VALUES (?, ?, ?)
                    ON CONFLICT(run, probe) DO UPDATE SET n = n + excluded.n''',
@@ -520,7 +590,15 @@ class RunsManager:
         return view, 201
 
     def get_fragment(self, run_id, probe, offset_text):
-        """Return the confirmed raw bytes starting exactly at ``offset``."""
+        """Return the confirmed raw bytes starting exactly at ``offset``.
+
+        A stored shard whose bytes no longer match the digest of its first
+        confirmed bytes (equal-length archive corruption) answers ``409``:
+        the start was confirmed, so it is not a 404, but its current bytes
+        are not the archived evidence.  Healthy shards still return their
+        original bytes, and shards written by older versions (NULL digest)
+        keep the legacy behaviour.
+        """
         if not valid_id(run_id):
             raise ValueError('invalid run identifier')
         probe = check_probe(probe)
@@ -528,11 +606,15 @@ class RunsManager:
         with closing(self._connect()) as db:
             self._require_live_run(db, run_id)  # 410 for retired, 404 unknown
             row = db.execute(
-                'SELECT data FROM fragments WHERE run=? AND probe=? AND base=?',
+                'SELECT data, crc FROM fragments WHERE run=? AND probe=? AND base=?',
                 (run_id, probe, offset)).fetchone()
         if row is None:
             raise KeyError(f'{run_id}/{probe}/{offset}')
-        data = bytes(row[0])
+        data, crc = bytes(row[0]), row[1]
+        if crc is not None and (crc & 0xFFFFFFFF) != digest(data):
+            raise Conflict(
+                f'fragment {run_id}/{probe}/{offset} is corrupted; '
+                'repair required')
         return Raw(data, len(data))
 
     # -- delivery ---------------------------------------------------------------
@@ -556,13 +638,18 @@ class RunsManager:
             db.execute('BEGIN')
             try:
                 row = db.execute(
-                    'SELECT samples, decision FROM runs WHERE id=?',
+                    'SELECT samples, decision, repairable FROM runs WHERE id=?',
                     (run_id,)).fetchone()
                 if row is None:
                     if self._is_retired(db, run_id):
                         raise Gone(f'run {run_id} has been retired')
                     raise KeyError(run_id)
-                count, decision = row
+                count, decision, repairable = row
+                if repairable:
+                    # Repairable batches are served exclusively through the
+                    # evidence-aware /verified entry, never this raw spool.
+                    raise Conflict(
+                        'repairable runs deliver through /runs/<id>/verified')
                 if decision != 'released':
                     raise Conflict('run is not released for delivery')
                 spool = tempfile.NamedTemporaryFile(
@@ -604,6 +691,208 @@ class RunsManager:
                     pass
 
         return Raw(chunks(), count * 2)
+
+    # -- archive repair and evidence-aware delivery ----------------------------
+
+    def repair(self, run_id, probe, offset_text, body):
+        """Restore damaged shards from the station's own raw collection record.
+
+        The record uses the same little-endian sample coding as a fragment
+        but may cross fragment boundaries.  It must line up exactly with the
+        confirmed fragment grid (first fragment starts at the record offset,
+        the last one ends at the record end, no gaps), cover at least one
+        and at most :data:`MAX_REPAIR_FRAGMENTS` complete confirmed
+        fragments, and stay inside the probe.
+
+        Every covered fragment — healthy ones included — must agree with the
+        bytes first confirmed for that shard: a healthy shard is compared
+        directly, a damaged shard's replacement must hash to the immutable
+        first-confirmed digest.  A single failure rejects the whole request,
+        so a repair is all-or-nothing; a valid record is idempotent and may
+        be resubmitted any number of times.
+        """
+        if not valid_id(run_id):
+            raise ValueError('invalid run identifier')
+        probe = check_probe(probe)
+        offset = parse_offset(offset_text)
+        body = check_repair_body(body)
+        samples = len(body) // 2
+        record_end = offset + samples
+
+        with self._immediate() as db:
+            run = self._require_live_run(db, run_id)
+            count = run['samples']
+            if not run['repairable'] or run['decision'] != 'released':
+                raise Conflict(
+                    'repair is only open to released, repairable runs')
+            if record_end > count:
+                raise ValueError('repair range exceeds the probe sample count')
+
+            covered = db.execute(
+                '''SELECT base, n, data, crc FROM fragments
+                   WHERE run=? AND probe=? AND base < ? AND base + n > ?
+                   ORDER BY base''',
+                (run_id, probe, record_end, offset)).fetchall()
+            # Grid/boundary/coverage problems are malformed requests (400).
+            if not covered:
+                raise ValueError('repair record covers no confirmed fragment')
+            if len(covered) > MAX_REPAIR_FRAGMENTS:
+                raise ValueError(
+                    f'a repair record covers at most {MAX_REPAIR_FRAGMENTS} '
+                    'confirmed fragments')
+            first_base = covered[0][0]
+            last_base, last_n = covered[-1][0], covered[-1][1]
+            if first_base != offset or last_base + last_n != record_end:
+                raise ValueError(
+                    'repair record must start and end on confirmed fragment '
+                    'boundaries')
+            cursor = first_base
+            for base, n, _data, _crc in covered:
+                if base != cursor:
+                    raise ValueError(
+                        'repair record must cover whole fragments with no gaps')
+                cursor = base + n
+
+            updates = []
+            for base, n, stored, crc in covered:
+                stored = bytes(stored)
+                rel = base - offset
+                candidate = body[rel * 2:(rel + n) * 2]
+                if stored == candidate:
+                    # The archive already holds these bytes.  When the shard
+                    # is damaged the station record repeats the corrupted
+                    # value: it cannot serve as a repair.
+                    if crc is not None and (crc & 0xFFFFFFFF) != digest(stored):
+                        raise Conflict(
+                            f'repair record keeps corrupted fragment at {base}')
+                    continue
+                # A differing record is only acceptable for a shard whose
+                # stored bytes actually fail their first-confirmed digest,
+                # and only when the replacement restores those bytes.
+                if crc is None or (crc & 0xFFFFFFFF) == digest(stored):
+                    raise Conflict(
+                        f'repair record disagrees with healthy fragment at {base}')
+                if (crc & 0xFFFFFFFF) != digest(candidate):
+                    raise Conflict(
+                        f'repair record does not restore fragment at {base}')
+                updates.append((candidate, run_id, probe, base))
+
+            for candidate, rid, prb, base in updates:
+                # Only the blob changes: fragment start, length and the
+                # immutable first-confirmed digest stay in place.
+                db.execute(
+                    'UPDATE fragments SET data=? WHERE run=? AND probe=? AND base=?',
+                    (candidate, rid, prb, base))
+            view = self._view(self._find_run(db, run_id))
+        return view, 200
+
+    def verified(self, run_id, start, end):
+        """Open an evidence-aware JSON Lines delivery of a primary interval.
+
+        Eligibility (known/live, repairable, released, in-bounds non-empty
+        range) is settled before the first byte so contract failures are
+        ordinary JSON error responses; the streamed body then re-verifies
+        the archive at every step instead of trusting an opening snapshot.
+        """
+        if not valid_id(run_id):
+            raise ValueError('invalid run identifier')
+        if type(start) is not int or type(end) is not int:
+            raise ValueError('start and end must be integers')
+        with closing(self._connect()) as db:
+            run = self._require_live_run(db, run_id)
+            count = run['samples']
+            if not 0 <= start < end <= count:
+                raise ValueError(
+                    'range must be non-empty and inside the batch: '
+                    f'0 <= start < end <= {count}')
+            if not run['repairable'] or run['decision'] != 'released':
+                raise Conflict(
+                    'verified delivery requires a released, repairable run')
+        return Lines(self._verified_lines(run_id, start, end))
+
+    @staticmethod
+    def _terminal(next_pos, status):
+        return (json.dumps({'next': next_pos, 'status': status},
+                           ensure_ascii=False) + '\n').encode()
+
+    def _verified_lines(self, run_id, start, end):
+        """Yield JSONL lines, re-checking both probes against the archive.
+
+        Each primary position is emitted only once the primary shard and
+        every overlapping witness shard have been read and matched against
+        their first-confirmed digests *in this request*.  Corruption
+        appearing while the response is in flight therefore stops the
+        stream at the intersection of the damaged shard and the requested
+        range; bytes already verified earlier in the same response remain
+        deliverable.  Queries are short, autocommitted reads, so a paused
+        client holds no SQLite snapshot and no spool file is created.
+        """
+        primary_sql = (
+            'SELECT base, n, data, crc FROM fragments '
+            "WHERE run=? AND probe='primary' AND base<=? AND base+n>? "
+            'ORDER BY base LIMIT 1')
+        witness_sql = (
+            'SELECT base, n, data, crc FROM fragments '
+            "WHERE run=? AND probe='witness' AND base<? AND base+n>? "
+            'ORDER BY base')
+        db = self._connect()
+        try:
+            pos = start
+            while pos < end:
+                row = db.execute(primary_sql, (run_id, pos, pos)).fetchone()
+                if row is None:
+                    # No confirmed primary fragment covers this position.
+                    yield self._terminal(pos, 'needs_repair')
+                    return
+                base, n, data, crc = row
+                data = bytes(data)
+                if crc is not None and (crc & 0xFFFFFFFF) != digest(data):
+                    # Damaged primary shard: stop at its entry into the range.
+                    yield self._terminal(max(base, pos), 'needs_repair')
+                    return
+                stop = min(base + n, end)
+
+                # Walk every witness shard overlapping [pos, stop) to find
+                # the first position whose two-probe evidence is incomplete.
+                # Rows stream one at a time so the peak footprint stays at
+                # one shard per probe.
+                good_until = pos
+                witness_cursor = db.execute(witness_sql, (run_id, stop, pos))
+                blocked = False
+                for wb, _wn, wdata, wcrc in witness_cursor:
+                    if wb > good_until:
+                        break  # a gap in the confirmed witness coverage
+                    wdata = bytes(wdata)
+                    if wcrc is not None and (wcrc & 0xFFFFFFFF) != digest(wdata):
+                        # A damaged witness shard still leaves every earlier
+                        # position (up to its start) fully evidenced.
+                        good_until = max(good_until, wb)
+                        blocked = True
+                        break
+                    good_until = max(good_until, wb + _wn)
+                witness_cursor.close()
+
+                # Only the verified prefix of this primary shard is sent;
+                # the first under-evidenced position is the resume point.
+                emit_until = min(good_until, stop)
+                segment = data[(pos - base) * 2:(emit_until - base) * 2]
+                sent = 0
+                while sent < len(segment):
+                    step = min(VERIFIED_LINE_SAMPLES * 2, len(segment) - sent)
+                    line = {
+                        'offset': pos + sent // 2,
+                        'data': base64.b64encode(
+                            segment[sent:sent + step]).decode('ascii'),
+                    }
+                    yield (json.dumps(line, ensure_ascii=False) + '\n').encode()
+                    sent += step
+                if emit_until < stop:
+                    yield self._terminal(emit_until, 'needs_repair')
+                    return
+                pos = stop
+            yield self._terminal(end, 'complete')
+        finally:
+            db.close()
 
     # -- retention and retirement ----------------------------------------------
 

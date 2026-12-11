@@ -4,12 +4,13 @@ import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 
 from releases import Conflict, REVIEWERS, Releases
 from ops import OpsBroker
 from handoff import HANDOFF_BODY_LIMIT, RECEIVE_BODY_LIMIT
-from runs import MAX_FRAGMENT_BYTES, Raw
+from runs import MAX_FRAGMENT_BYTES, MAX_REPAIR_BYTES, Lines, Raw
 from runs import Gone as RunGone
 
 
@@ -50,6 +51,8 @@ class Handler(BaseHTTPRequestHandler):
             routed = self.route()
             if isinstance(routed, Raw):
                 return self.respond_raw(routed)
+            if isinstance(routed, Lines):
+                return self.respond_lines(routed)
             if isinstance(routed, tuple):
                 result, code = routed
             else:
@@ -74,6 +77,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def respond_lines(self, lines):
+        # The body length is only known while it is produced; close the
+        # connection after the last line instead of promising a length.
+        self.send_response(lines.code)
+        self.send_header('Content-Type', lines.content_type)
+        self.send_header('Connection', 'close')
+        self.close_connection = True
+        self.end_headers()
+        chunks = lines.chunks
+        if isinstance(chunks, (bytes, bytearray, memoryview)):
+            chunks = (chunks,)
+        try:
+            for chunk in chunks:
+                self._write_all(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def respond_raw(self, raw):
         self.send_response(raw.code)
@@ -209,6 +229,26 @@ class Handler(BaseHTTPRequestHandler):
                 f'up to {limit}')
         return b''.join(parts)
 
+    def _verified_range(self):
+        """Parse ``?start=<int>&end=<int>`` for verified delivery."""
+        raw_query = (self.path.split('?', 1)[1]
+                     if '?' in self.path else '')
+        pieces = raw_query.split('&') if raw_query else []
+        keys = [piece.split('=', 1)[0] for piece in pieces]
+        if sorted(keys) != ['end', 'start']:
+            raise ValueError(
+                'verified delivery needs integer ?start=<int>&end=<int>')
+        query = parse_qs(raw_query)
+        try:
+            start_text, end_text = query['start'][0], query['end'][0]
+            if (not start_text.isdigit() or not end_text.isdigit()):
+                raise ValueError
+            start, end = int(start_text), int(end_text)
+        except (ValueError, KeyError, IndexError):
+            raise ValueError(
+                'verified delivery needs integer ?start=<int>&end=<int>')
+        return start, end
+
     def route(self):
         if self.command == 'GET' and self.path.split('?', 1)[0] == '/health':
             return {'ready': True}
@@ -260,6 +300,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(parts) == 2 and parts[1] == 'delivery':
                     if self.command == 'GET':
                         return backend.deliver_run(parts[0])
+                elif len(parts) == 2 and parts[1] == 'verified':
+                    if self.command == 'GET':
+                        start, end = self._verified_range()
+                        return backend.verified_run(parts[0], start, end)
                 elif len(parts) == 3:
                     run_id, probe, offset = parts
                     if self.command == 'POST':
@@ -267,6 +311,11 @@ class Handler(BaseHTTPRequestHandler):
                             run_id, probe, offset, self.raw_body(MAX_FRAGMENT_BYTES))
                     if self.command == 'GET':
                         return backend.get_fragment(run_id, probe, offset)
+                elif len(parts) == 4 and parts[1] == 'repair':
+                    if self.command == 'POST':
+                        return backend.repair_run(
+                            parts[0], parts[2], parts[3],
+                            self.raw_body(MAX_REPAIR_BYTES))
                 raise KeyError(name)
             if resource == 'artifact' and self.command == 'GET':
                 return backend.inspect(name)
