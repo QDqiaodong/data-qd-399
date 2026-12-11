@@ -432,6 +432,9 @@ class OpsBroker:
         self._dispatcher.start()
 
     def close(self):
+        if getattr(self, '_closed', False):
+            return
+        self._closed = True
         self.runs.close()
         self._stop.set()
         self._kick.set()
@@ -510,6 +513,12 @@ class OpsBroker:
 
     def deliver_run(self, run_id):
         return self.runs.deliver(run_id)
+
+    def set_retention(self, run_id, body):
+        return self.runs.set_retention(run_id, body)
+
+    def retire_run(self, run_id, body):
+        return self.runs.retire(run_id, body)
 
     # -- Ordered background dispatcher -------------------------------------
 

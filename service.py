@@ -10,6 +10,7 @@ from releases import Conflict, REVIEWERS, Releases
 from ops import OpsBroker
 from handoff import HANDOFF_BODY_LIMIT, RECEIVE_BODY_LIMIT
 from runs import MAX_FRAGMENT_BYTES, Raw
+from runs import Gone as RunGone
 
 
 def request(address, path, payload=None):
@@ -55,6 +56,8 @@ class Handler(BaseHTTPRequestHandler):
                 result, code = routed, 200
         except KeyError:
             result, code = {'error': 'artifact or endpoint not found'}, 404
+        except RunGone as error:
+            result, code = {'error': str(error)}, 410
         except Conflict as error:
             result, code = {'error': str(error)}, 409
         except (ValueError, RecursionError) as error:
@@ -101,6 +104,23 @@ class Handler(BaseHTTPRequestHandler):
         if not 1 <= size <= 4096:
             raise ValueError('invalid request size')
         obj = json.loads(self.rfile.read(size))
+        if not isinstance(obj, dict):
+            raise ValueError('expected request object')
+        return obj
+
+    def object_body_allow_empty(self):
+        """Like :meth:`body` but an empty body is treated as ``{}``."""
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid request size')
+        if size < 0 or size > 4096:
+            raise ValueError('invalid request size')
+        raw = self.rfile.read(size) if size > 0 else b''
+        try:
+            obj = json.loads(raw.decode('utf-8')) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError('invalid JSON request body')
         if not isinstance(obj, dict):
             raise ValueError('expected request object')
         return obj
@@ -221,6 +241,15 @@ class Handler(BaseHTTPRequestHandler):
                     return backend.receive_package(name, body)
                 if self.command == 'GET':
                     return backend.get_receive(name)
+            if resource == 'retention':
+                if self.command == 'POST':
+                    return backend.set_retention(name, self.body())
+                raise KeyError(name)
+            if resource == 'retire':
+                if self.command == 'POST':
+                    return backend.retire_run(
+                        name, self.object_body_allow_empty())
+                raise KeyError(name)
             if resource == 'runs':
                 parts = name.split('/')
                 if len(parts) == 1:
