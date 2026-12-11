@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 
-from releases import Conflict, REVIEWERS, Releases
+from releases import Conflict, REVIEWERS
 from ops import OpsBroker
 from handoff import HANDOFF_BODY_LIMIT, RECEIVE_BODY_LIMIT
 from runs import MAX_FRAGMENT_BYTES, MAX_REPAIR_BYTES, Lines, Raw
@@ -145,6 +145,22 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('expected request object')
         return obj
 
+    def _empty_object_required(self):
+        """Relocation requests must carry exactly the empty object ``{}``."""
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except (TypeError, ValueError):
+            raise ValueError('invalid request size')
+        if size < 0 or size > 4096:
+            raise ValueError('invalid request size')
+        raw = self.rfile.read(size) if size > 0 else b''
+        try:
+            obj = json.loads(raw.decode('utf-8')) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError('invalid JSON request body')
+        if not isinstance(obj, dict) or obj:
+            raise ValueError('expected an empty request object')
+
     def json_object_body(self, limit):
         """Read and parse a JSON object body bounded by ``limit`` bytes."""
         try:
@@ -281,6 +297,19 @@ class Handler(BaseHTTPRequestHandler):
                     return backend.receive_package(name, body)
                 if self.command == 'GET':
                     return backend.get_receive(name)
+            if resource == 'relocate':
+                parts = name.split('/')
+                if len(parts) == 1:
+                    if self.command == 'POST':
+                        self._empty_object_required()
+                        return backend.prepare_relocation(parts[0]), 202
+                    if self.command == 'GET':
+                        return backend.get_relocation(parts[0])
+                elif len(parts) == 2 and parts[1] == 'commit':
+                    if self.command == 'POST':
+                        self._empty_object_required()
+                        return backend.commit_relocation(parts[0]), 202
+                raise KeyError(name)
             if resource == 'retention':
                 if self.command == 'POST':
                     return backend.set_retention(name, self.body())
@@ -336,8 +365,13 @@ def main():
     parser.add_argument('target')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--calibration-standby', default=None,
+                        help='standby calibration library for an online relocation')
     args = parser.parse_args()
-    backend = OpsBroker(args.target) if args.role == 'broker' else Worker(args.target, args.role)
+    if args.role == 'broker':
+        backend = OpsBroker(args.target, args.calibration_standby)
+    else:
+        backend = Worker(args.target, args.role)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()

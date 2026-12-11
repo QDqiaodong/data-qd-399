@@ -175,10 +175,16 @@ class HandoffManager:
     survive broker restarts.
     """
 
-    def __init__(self, calibration_path, releases=None):
+    def __init__(self, calibration_path, releases=None, path_provider=None,
+                 guard=None):
         self.calibration_path = str(calibration_path)
         self.ops_path = self.calibration_path + '.ops'
         self.releases = releases
+        #: Returns the calibration path that currently owns the truth.  After
+        #: an online relocation that is the standby file.
+        self.path_provider = path_provider or (lambda: self.calibration_path)
+        #: Context manager serialising reads against a relocation switch.
+        self.guard = guard
         with closing(self._ops_connect()) as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
@@ -212,7 +218,7 @@ class HandoffManager:
         a concurrent switch cannot be paired with review conclusions committed
         after that switch.  All rows of each domain share one snapshot.
         """
-        db = sqlite3.connect(self.calibration_path, timeout=2,
+        db = sqlite3.connect(self.path_provider(), timeout=2,
                              isolation_level=None)
         try:
             db.execute('PRAGMA busy_timeout=2000')
@@ -284,7 +290,11 @@ class HandoffManager:
                 raise Conflict(
                     f'capacity of {MAX_SOURCE_PACKAGES} handoff packages reached')
 
-        package = self._snapshot_package()
+        if self.guard is not None:
+            with self.guard():
+                package = self._snapshot_package()
+        else:
+            package = self._snapshot_package()
         if (len(package['artifacts']) > MAX_ARTIFACTS_PER_PACKAGE
                 or len(package['stations']) > MAX_STATIONS_PER_PACKAGE):
             raise Conflict(

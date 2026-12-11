@@ -25,10 +25,11 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from releases import Conflict, REVIEWERS, Releases
 from handoff import HandoffManager
+from relocate import Relocator
 from runs import RunsManager
 
 #: Artifact (and operation/station) identifier grammar shared with the broker.
@@ -163,11 +164,31 @@ class OpsStore:
                     updated_at REAL NOT NULL
                 );
             ''')
+        self._anchor = None
+        self.hold_open()
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=10)
         db.execute('PRAGMA synchronous=FULL')
         return db
+
+    def hold_open(self):
+        """Keep one idle connection open for the store's lifetime.
+
+        SQLite checkpoints and truncates the WAL whenever the *last*
+        connection closes.  Without a long-lived handle, every short read
+        (a dispatcher poll, a relocation state query) would rewrite WAL
+        pages back into the database file, burning disk bandwidth for
+        nothing.  The anchor is never used for queries.
+        """
+        if getattr(self, '_anchor', None) is None:
+            self._anchor = self.connect()
+        return self._anchor
+
+    def close(self):
+        anchor, self._anchor = getattr(self, '_anchor', None), None
+        if anchor is not None:
+            anchor.close()
 
     @staticmethod
     def _locked(exc):
@@ -415,14 +436,86 @@ class _Heartbeat(threading.Thread):
         self._stop_event.set()
 
 
+class Calibration:
+    """Routes every calibration access to the currently authoritative file.
+
+    Holds a process-shared lock for the duration of each operation so a write
+    can never be acknowledged against a library the relocation has already
+    frozen.  One ``Releases`` instance is cached per concrete path; a cached
+    connection is only reused while no switch can be in flight (reads take
+    the shared guard, so a cached handle cannot outlive its file).
+    """
+
+    def __init__(self, relocator):
+        self.relocator = relocator
+        self._stores = {}
+        self._lock = threading.Lock()
+        # Create/open the library that is authoritative on start-up, exactly
+        # as the original broker did (including schema creation).
+        self.current()
+
+    def current_path(self):
+        return self.relocator.authority()
+
+    def current(self):
+        path = self.current_path()
+        with self._lock:
+            store = self._stores.get(path)
+            if store is None:
+                store = Releases(path)
+                self._stores[path] = store
+            return store
+
+    @property
+    def path(self):
+        return self.current_path()
+
+    # -- guarded access ----------------------------------------------------
+
+    @contextmanager
+    def transaction(self, write=False):
+        guard = (self.relocator.guard_write() if write
+                 else self.relocator.guard_read())
+        with guard:
+            with self.current().transaction(write=write) as db:
+                yield db
+
+    def connect(self):
+        return self.current().connect()
+
+    def inspect(self, name):
+        with self.relocator.guard_read():
+            return self.current().inspect(name)
+
+    def admit(self, name, samples):
+        with self.relocator.guard_write():
+            return self.current().admit(name, samples)
+
+    def change(self, generation, required):
+        with self.relocator.guard_write():
+            return self.current().change(generation, required)
+
+    def review(self, name, reviewer, generation, accepted):
+        with self.relocator.guard_write():
+            return self.current().review(name, reviewer, generation, accepted)
+
+    def admit_batch_frozen(self, entries):
+        with self.relocator.guard_write():
+            return self.current().admit_batch_frozen(entries)
+
+
 class OpsBroker:
     """HTTP backend combining the original Releases store with the ops queue."""
 
-    def __init__(self, path):
+    def __init__(self, path, standby_path=None):
         self.path = os.path.abspath(str(path))
-        self.releases = Releases(self.path)
+        self.relocator = Relocator(self.path, standby_path)
+        self.releases = Calibration(self.relocator)
         self.store = OpsStore(self.path)
-        self.handoffs = HandoffManager(self.path, releases=self.releases)
+        self.handoffs = HandoffManager(
+            self.path, releases=self.releases,
+            path_provider=self.releases.current_path,
+            guard=self.relocator.guard_read)
         self.runs = RunsManager(self.path, self.store.active)
         self.instance_id = f'{uuid.uuid4().hex[:12]}-{os.getpid()}'
         self._stop = threading.Event()
@@ -430,15 +523,40 @@ class OpsBroker:
         self._dispatcher = threading.Thread(
             target=self._dispatch_loop, name='ops-dispatch', daemon=True)
         self._dispatcher.start()
+        # A relocation only needs background attention once one is requested;
+        # an otherwise idle broker must not write to disk every few seconds.
+        self._relocation_kick = threading.Event()
+        self._relocation_thread = threading.Thread(
+            target=self._relocation_loop, name='relocate-dispatch', daemon=True)
+        self._relocation_thread.start()
 
     def close(self):
         if getattr(self, '_closed', False):
             return
         self._closed = True
         self.runs.close()
+        self.relocator.close()
+        self.store.close()
         self._stop.set()
         self._kick.set()
         self._dispatcher.join(timeout=2)
+        self._relocation_thread.join(timeout=2)
+
+    # -- relocation worker -------------------------------------------------
+
+    def _relocation_loop(self):
+        """Wake the relocator only when a relocation exists or is created."""
+        while not self._stop.is_set():
+            try:
+                row = self.relocator.record()
+            except sqlite3.Error:
+                row = None
+            if row is not None:
+                self.relocator.start()
+                self.relocator._stop.wait()
+                return
+            self._relocation_kick.wait(0.25)
+            self._relocation_kick.clear()
 
     # -- Original calibration endpoints (unchanged semantics) --------------
 
@@ -453,6 +571,21 @@ class OpsBroker:
 
     def review(self, name, reviewer, generation, accepted):
         return self.releases.review(name, reviewer, generation, accepted)
+
+    # -- Online calibration library relocation -----------------------------
+
+    def prepare_relocation(self, reloc_id):
+        result = {'state': self.relocator.prepare(reloc_id)}
+        self._relocation_kick.set()
+        return result
+
+    def commit_relocation(self, reloc_id):
+        result = {'state': self.relocator.commit(reloc_id)}
+        self._relocation_kick.set()
+        return result
+
+    def get_relocation(self, reloc_id):
+        return {'state': self.relocator.state(reloc_id)}
 
     # -- New ops endpoints -------------------------------------------------
 

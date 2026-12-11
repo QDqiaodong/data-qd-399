@@ -285,7 +285,9 @@ class RunsManager:
         #: callable(station) -> {'artifact', 'generation', 'samples'} or
         #: KeyError for a station that was never enabled.
         self.station_snapshot = station_snapshot
+        self._anchor = None
         self._init_storage()
+        self._hold_open()
         self._stop = threading.Event()
         self._kick = threading.Event()
         self._checker = threading.Thread(
@@ -378,6 +380,9 @@ class RunsManager:
         self._stop.set()
         self._kick.set()
         self._checker.join(timeout=2)
+        anchor, self._anchor = getattr(self, '_anchor', None), None
+        if anchor is not None:
+            anchor.close()
 
     # -- storage helpers ----------------------------------------------------
 
@@ -386,6 +391,17 @@ class RunsManager:
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA busy_timeout=10000')
         return db
+
+    def _hold_open(self):
+        """Keep one idle connection open for the store's lifetime.
+
+        SQLite checkpoints the WAL whenever the last connection closes, so
+        without a long-lived handle every short poll read rewrites pages back
+        into the database file for no benefit.
+        """
+        if getattr(self, '_anchor', None) is None:
+            self._anchor = self._connect()
+        return self._anchor
 
     @staticmethod
     def _locked(exc):
